@@ -1,0 +1,308 @@
+services:
+
+  postgres:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}" ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: [ "CMD", "redis-cli", "ping" ]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  # LocalStack simulates AWS services (SQS, SNS, DynamoDB, S3, Lambda) locally
+  localstack:
+    image: localstack/localstack:3.8.1
+    # Do NOT add env_file here - it leaks LOCALSTACK_AUTH_TOKEN from .env
+    # which makes LocalStack attempt pro license activation and fail with exit 55
+    ports:
+      - "4566:4566"
+    environment:
+      SERVICES: "sqs,sns,dynamodb,s3"
+      DEBUG: "0"
+      AWS_DEFAULT_REGION: "us-east-1"
+      DOCKER_HOST: "unix:///var/run/docker.sock"
+    volumes:
+      - localstack_data:/var/lib/localstack
+      - /var/run/docker.sock:/var/run/docker.sock
+    healthcheck:
+      test: [ "CMD", "curl", "-f", "http://localhost:4566/_localstack/health" ]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+
+  # Runs after LocalStack is healthy to provision all AWS resources
+  localstack-init:
+    image: amazon/aws-cli
+    depends_on:
+      localstack:
+        condition: service_healthy
+    environment:
+      - AWS_ACCESS_KEY_ID=test
+      - AWS_SECRET_ACCESS_KEY=test
+      - AWS_DEFAULT_REGION=us-east-1
+    volumes:
+      - ./localstack-setup.sh:/localstack-setup.sh:ro
+    entrypoint: [ "/bin/bash", "/localstack-setup.sh" ]
+    restart: "no"
+
+  pricing-engine:
+    build: ./pricing-engine
+    env_file: .env
+    environment:
+      REDIS_HOST: redis
+      POSTGRES_HOST: postgres
+      DEMAND_SERVICE_URL: http://demand-service:8002
+      DRIVER_SERVICE_URL: http://driver-service:8003
+      COMPETITOR_SERVICE_URL: http://competitor-service:8005
+      ANALYTICS_SERVICE_URL: http://analytics-service:8004
+      LOCALSTACK_ENDPOINT: http://localstack:4566
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      AWS_DEFAULT_REGION: us-east-1
+    ports:
+      - "8001:8001"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      demand-service:
+        condition: service_started
+      driver-service:
+        condition: service_started
+
+  demand-service:
+    build: ./demand-service
+    env_file: .env
+    environment:
+      REDIS_HOST: redis
+      POSTGRES_HOST: postgres
+      LOCALSTACK_ENDPOINT: http://localstack:4566
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      AWS_DEFAULT_REGION: us-east-1
+    ports:
+      - "8002:8002"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  driver-service:
+    build: ./driver-service
+    env_file: .env
+    environment:
+      REDIS_HOST: redis
+      POSTGRES_HOST: postgres
+      LOCALSTACK_ENDPOINT: http://localstack:4566
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      AWS_DEFAULT_REGION: us-east-1
+    ports:
+      - "8003:8003"
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  analytics-service:
+    build: ./analytics-service
+    env_file: .env
+    environment:
+      REDIS_HOST: redis
+      POSTGRES_HOST: postgres
+      USE_DB: "true"
+      LOCALSTACK_ENDPOINT: http://localstack:4566
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      AWS_DEFAULT_REGION: us-east-1
+    ports:
+      - "8004:8004"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  competitor-service:
+    build: ./competitor-service
+    env_file: .env
+    ports:
+      - "8005:8005"
+
+  ride-service:
+    build: ./ride-service
+    env_file: .env
+    environment:
+      REDIS_HOST: redis
+      POSTGRES_HOST: postgres
+      USE_DB: "true"
+      PRICING_ENGINE_URL: http://pricing-engine:8001
+      ANALYTICS_SERVICE_URL: http://analytics-service:8004
+      LOCALSTACK_ENDPOINT: http://localstack:4566
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      AWS_DEFAULT_REGION: us-east-1
+    ports:
+      - "8006:8006"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      pricing-engine:
+        condition: service_started
+
+  auth-service:
+    build: ./auth-service
+    env_file: .env
+    environment:
+      POSTGRES_HOST: postgres
+      JWT_SECRET: ${JWT_SECRET:-pricing-system-secret-2024}
+    ports:
+      - "8007:8007"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  notification-service:
+    build: ./notification-service
+    ports:
+      - "8009:8009"
+
+  agent-service:
+    build: ./agent-service
+    env_file: .env
+    environment:
+      POSTGRES_HOST: postgres
+      GROQ_API_KEY: ${GROQ_API_KEY}
+      DEMAND_SERVICE_URL: http://demand-service:8002
+      DRIVER_SERVICE_URL: http://driver-service:8003
+      ANALYTICS_SERVICE_URL: http://analytics-service:8004
+      LOCALSTACK_ENDPOINT: http://localstack:4566
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      AWS_DEFAULT_REGION: us-east-1
+    ports:
+      - "8010:8010"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      demand-service:
+        condition: service_started
+      driver-service:
+        condition: service_started
+
+  matching-service:
+    build: ./matching-service
+    env_file: .env
+    environment:
+      POSTGRES_HOST: postgres
+      NOTIFICATION_SERVICE_URL: http://notification-service:8009
+      AGENT_SERVICE_URL: http://agent-service:8010
+      LOCALSTACK_ENDPOINT: http://localstack:4566
+      SQS_RIDE_BOOKING_URL: http://localstack:4566/000000000000/ride-booking-events
+      SNS_RIDE_STATUS_ARN: arn:aws:sns:us-east-1:000000000000:ride-status-updates
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      AWS_DEFAULT_REGION: us-east-1
+    ports:
+      - "8008:8008"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      notification-service:
+        condition: service_started
+      agent-service:
+        condition: service_started
+
+  simulator:
+    build: ./simulator
+    env_file: .env
+    environment:
+      REDIS_HOST: redis
+      POSTGRES_HOST: postgres
+      PRICING_ENGINE_URL: http://pricing-engine:8001
+      DEMAND_SERVICE_URL: http://demand-service:8002
+      DRIVER_SERVICE_URL: http://driver-service:8003
+      ANALYTICS_SERVICE_URL: http://analytics-service:8004
+      COMPETITOR_SERVICE_URL: http://competitor-service:8005
+      RIDE_SERVICE_URL: http://ride-service:8006
+    depends_on:
+      ride-service:
+        condition: service_started
+      demand-service:
+        condition: service_started
+      driver-service:
+        condition: service_started
+      pricing-engine:
+        condition: service_started
+
+  dashboard:
+    build: ./dashboard
+    environment:
+      PRICING_ENGINE_URL: http://pricing-engine:8001
+      DEMAND_SERVICE_URL: http://demand-service:8002
+      DRIVER_SERVICE_URL: http://driver-service:8003
+      ANALYTICS_SERVICE_URL: http://analytics-service:8004
+      COMPETITOR_SERVICE_URL: http://competitor-service:8005
+      RIDE_SERVICE_URL: http://ride-service:8006
+      AGENT_SERVICE_URL: http://agent-service:8010
+      GROQ_API_KEY: ${GROQ_API_KEY}
+    ports:
+      - "8501:8501"
+    depends_on:
+      pricing-engine:
+        condition: service_started
+      analytics-service:
+        condition: service_started
+
+  frontend:
+    build: ./frontend
+    ports:
+      - "3000:3000"
+    depends_on:
+      auth-service:
+        condition: service_started
+      matching-service:
+        condition: service_started
+      pricing-engine:
+        condition: service_started
+      notification-service:
+        condition: service_started
+
+  api-gateway:
+    image: nginx:alpine
+    volumes:
+      - ./api-gateway/nginx.conf:/etc/nginx/nginx.conf:ro
+    ports:
+      - "80:80"
+    depends_on:
+      pricing-engine:
+        condition: service_started
+      demand-service:
+        condition: service_started
+      driver-service:
+        condition: service_started
+      analytics-service:
+        condition: service_started
+      competitor-service:
+        condition: service_started
+
+volumes:
+  postgres_data:
+  localstack_data:
